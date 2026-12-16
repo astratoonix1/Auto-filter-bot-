@@ -34,7 +34,7 @@ block someone from the bot; `/kick` removes a member from a group.
 1. Create a bot with @BotFather. For group search run `/setprivacy` -> Disable.
    For inline mode run `/setinline`.
 2. Copy `.env.example` to `.env`, fill `BOT_TOKEN` and `ADMIN_IDS`.
-3. Make the bot an **administrator** in every source channel, then `/add_channel -100...`.
+3. Make the bot an **administrator** in every source channel, then put its id in `SOURCE_CHANNELS` (or use `/add_channel -100...`).
 4. Run: `pip install -r requirements.txt` then `python -m bot.main`
    (or `docker compose up -d --build`).
 5. Render: use the Dockerfile as a Background Worker, mount a disk at `/app/data`.
@@ -42,6 +42,12 @@ block someone from the bot; `/kick` removes a member from a group.
 ## Old files
 Telegram bots cannot read channel history. Forward old files from the channel to the
 bot in private chat (as admin); each indexed file gets a 👍 reaction.
+
+## MongoDB (optional)
+Set `MONGO_URI` (for example a free MongoDB Atlas cluster) and the bot stores everything in
+MongoDB instead of SQLite, so data survives redeploys on hosts without a disk. Leave it empty to
+keep using SQLite. In Atlas, allow your server's IP under Network Access (0.0.0.0/0 on free hosts).
+The two engines are separate: existing SQLite data is not copied to MongoDB automatically.
 
 ## Tests
 `python -m unittest discover -s tests -v`
