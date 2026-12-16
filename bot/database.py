@@ -599,4 +599,35 @@ class Database:
             "searches": meta.get("searches", 0),
             "missed": q("SELECT COUNT(*) FROM missed_searches"),
             "fts": self.fts_enabled,
+            "engine": "SQLite (FTS5)" if self.fts_enabled else "SQLite (LIKE)",
         }
+
+
+class AsyncAdapter:
+    """
+    Makes the synchronous SQLite ``Database`` look like the async MongoDB one.
+
+    ``main.py`` always writes ``await db.some_method(...)``.  For MongoDB that
+    is natural.  For SQLite this adapter wraps every method in a coroutine, so
+    the rest of the bot does not care which storage engine is active.  (SQLite
+    calls finish in well under a millisecond, so running them directly inside
+    the coroutine is fine.)
+    """
+
+    def __init__(self, backend: Database) -> None:
+        self._backend = backend
+        self.name = "SQLite"
+        self.fts_enabled = backend.fts_enabled
+
+    async def init(self) -> None:
+        """Nothing to prepare for SQLite (the schema is created in __init__)."""
+
+    def __getattr__(self, attr):
+        target = getattr(self._backend, attr)
+        if not callable(target):
+            return target
+
+        async def call(*args, **kwargs):
+            return target(*args, **kwargs)
+
+        return call

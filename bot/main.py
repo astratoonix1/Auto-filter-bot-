@@ -50,7 +50,7 @@ from aiogram.types import (
 
 from . import keyboards as kb
 from .config import load_config
-from .database import Database
+from .database import AsyncAdapter, Database
 from .tmdb import TMDBClient, build_caption, cache_key, detect_quality, dumps, parse_title
 from .utils import (
     FILE_ICONS, FILTER_LABELS, RateLimiter, extract_media, human_size, shorten,
@@ -65,7 +65,14 @@ logging.basicConfig(
 log = logging.getLogger("autofilter")
 
 kb.configure(cfg.color_dots)
-db = Database(cfg.database_path)
+# Storage engine: MongoDB when MONGO_URI is set (data survives redeploys on
+# hosts without a persistent disk), otherwise a local SQLite file.  Both offer
+# the same async methods, so the rest of this file does not care which one runs.
+if cfg.mongo_uri:
+    from .mongo_database import MongoDatabase
+    db = MongoDatabase(cfg.mongo_uri, cfg.mongo_db_name)
+else:
+    db = AsyncAdapter(Database(cfg.database_path))
 
 # HTML is the default parse mode, so every dynamic text below is escaped with
 # ``esc`` before it is placed inside a message.
@@ -114,15 +121,15 @@ class GateMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
         if user and not user.is_bot:
-            if db.is_banned(user.id) and not is_admin(user.id):
+            if await db.is_banned(user.id) and not is_admin(user.id):
                 if isinstance(event, CallbackQuery):
                     await event.answer("🚫 You are banned from using this bot.", show_alert=True)
                 return None
-            db.upsert_user(user.id, user.first_name, user.username)
+            await db.upsert_user(user.id, user.first_name, user.username)
         chat = event.chat if isinstance(event, Message) else (
             event.message.chat if isinstance(event, CallbackQuery) and event.message else None)
         if chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-            db.upsert_chat(chat.id, chat.title or "", chat.type)
+            await db.upsert_chat(chat.id, chat.title or "", chat.type)
         return await handler(event, data)
 
 
@@ -154,10 +161,10 @@ def is_group(message: Message) -> bool:
     return message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
 
 
-def schedule_delete(chat_id: int, message_id: int, seconds: int) -> None:
+async def schedule_delete(chat_id: int, message_id: int, seconds: int) -> None:
     """Ask the background job to delete a message later."""
     if seconds > 0:
-        db.schedule_delete(chat_id, message_id, seconds)
+        await db.schedule_delete(chat_id, message_id, seconds)
 
 
 async def is_group_admin(chat_id: int, user_id: int) -> bool:
@@ -244,7 +251,7 @@ async def deliver(user_id: int, row) -> str:
     """
     # Free users get "protected" files (no forwarding / saving) unless disabled;
     # premium members only get protection when PROTECT_CONTENT=true for everybody.
-    protect = cfg.protect_content or (cfg.protect_free and not db.is_premium(user_id)
+    protect = cfg.protect_content or (cfg.protect_free and not await db.is_premium(user_id)
                                       and not is_admin(user_id))
     caption = None
     if cfg.custom_caption and row["file_type"] != "video_note":
@@ -265,22 +272,22 @@ async def deliver(user_id: int, row) -> str:
         text = str(exc).lower()
         if "message to copy not found" in text or "message_id_invalid" in text:
             # The post was removed from the channel.  Clean the dead record.
-            db.delete_file(row["id"])
+            await db.delete_file(row["id"])
             return "missing"
         log.warning("copy_message failed for record %s: %s", row["id"], exc)
         return "error"
 
-    db.bump_download(row["id"])
+    await db.bump_download(row["id"])
     # Premium members keep their files; everybody else gets the auto-delete timer.
-    if cfg.auto_delete_minutes and not db.is_premium(user_id):
+    if cfg.auto_delete_minutes and not await db.is_premium(user_id):
         minutes = cfg.auto_delete_minutes
-        schedule_delete(user_id, sent.message_id, minutes * 60)
+        await schedule_delete(user_id, sent.message_id, minutes * 60)
         notice = await bot.send_message(
             user_id,
             f"⏳ <b>This file will be deleted in {minutes} minute(s).</b>\n"
             "Forward it to your Saved Messages or download it now.",
         )
-        schedule_delete(user_id, notice.message_id, minutes * 60)
+        await schedule_delete(user_id, notice.message_id, minutes * 60)
     return "ok"
 
 
@@ -290,19 +297,19 @@ async def deliver_with_checks(user_id: int, record_id: int) -> str:
     if missing:
         await ask_to_join(user_id, missing, record_id)
         return "join"
-    row = db.get_file(record_id)
+    row = await db.get_file(record_id)
     if not row:
         return "missing"
     # ---- Premium lock: this is the ONLY place where files are released, and
     # every route (button, deep link, "I joined" re-check) passes through it.
-    if not (is_admin(user_id) or db.is_premium(user_id)):
+    if not (is_admin(user_id) or await db.is_premium(user_id)):
         if cfg.premium_only:
             return "premium"
-        if cfg.free_daily_limit and db.daily_count(user_id) >= cfg.free_daily_limit:
+        if cfg.free_daily_limit and await db.daily_count(user_id) >= cfg.free_daily_limit:
             return "limit"
     status = await deliver(user_id, row)
     if status == "ok":
-        db.bump_daily(user_id)
+        await db.bump_daily(user_id)
     return status
 
 
@@ -320,22 +327,22 @@ STATUS_TEXT = {
 # Search and result rendering
 # ==========================================================================
 
-def render_page(token: str, page: int, group: bool):
+async def render_page(token: str, page: int, group: bool):
     """
     Build ``(text, keyboard, total)`` for one page of a search.
 
     Returns ``None`` when the token has expired.
     """
-    srow = db.get_search(token)
+    srow = await db.get_search(token)
     if not srow:
         return None
     tokens = tokenize(srow["query"])
     size = cfg.page_size
-    rows, total = db.search(tokens, srow["ftype"], size, max(0, page) * size)
+    rows, total = await db.search(tokens, srow["ftype"], size, max(0, page) * size)
     pages = max(1, math.ceil(total / size))
     page = min(max(0, page), pages - 1)
     if total and not rows:                       # Page index was too high.
-        rows, total = db.search(tokens, srow["ftype"], size, page * size)
+        rows, total = await db.search(tokens, srow["ftype"], size, page * size)
 
     label = FILTER_LABELS.get(srow["ftype"], "All files")
     text = (
@@ -354,24 +361,24 @@ def render_page(token: str, page: int, group: bool):
 async def get_vocabulary():
     """Word list for spelling suggestions, refreshed every five minutes."""
     if time.time() - vocab_cache["time"] > 300:
-        words = await asyncio.to_thread(db.vocabulary)
+        words = await db.vocabulary()
         vocab_cache.update(time=time.time(), words=words, set=set(words))
     return vocab_cache["words"], vocab_cache["set"]
 
 
 async def send_not_found(message: Message, query: str, tokens: List[str], token: str) -> None:
     """The friendly "I did not catch this file" answer."""
-    db.record_missed(" ".join(tokens), message.from_user.id)
+    await db.record_missed(" ".join(tokens), message.from_user.id)
 
     # Try to fix typos, and only offer the fix when it really finds files.
     suggestion_token, suggestion_text = None, ""
     words, word_set = await get_vocabulary()
     fixed = await asyncio.to_thread(suggest_query, tokens, words, word_set)
     if fixed:
-        _, total = db.search(fixed, "all", 1, 0)
+        _, total = await db.search(fixed, "all", 1, 0)
         if total:
             suggestion_text = " ".join(fixed)
-            suggestion_token = db.create_search(message.from_user.id, suggestion_text, "all")
+            suggestion_token = await db.create_search(message.from_user.id, suggestion_text, "all")
 
     text = (
         "❌ <b>I did not catch this file</b>\n\n"
@@ -385,7 +392,7 @@ async def send_not_found(message: Message, query: str, tokens: List[str], token:
     sent = await message.reply(
         text, reply_markup=kb.not_found_keyboard(token, suggestion_token, suggestion_text))
     if is_group(message):
-        schedule_delete(sent.chat.id, sent.message_id, cfg.not_found_delete_seconds)
+        await schedule_delete(sent.chat.id, sent.message_id, cfg.not_found_delete_seconds)
 
 
 async def perform_search(message: Message, query: str) -> None:
@@ -402,9 +409,9 @@ async def perform_search(message: Message, query: str) -> None:
             await message.reply("⏳ You are searching too fast. Please wait a few seconds.")
         return
 
-    db.bump("searches")
-    token = db.create_search(user.id, " ".join(tokens), "all")
-    rendered = render_page(token, 0, group)
+    await db.bump("searches")
+    token = await db.create_search(user.id, " ".join(tokens), "all")
+    rendered = await render_page(token, 0, group)
     if rendered is None or rendered[2] == 0:
         if group and not cfg.group_not_found_reply:
             return
@@ -414,7 +421,7 @@ async def perform_search(message: Message, query: str) -> None:
     text, markup, _ = rendered
     sent = await message.reply(text, reply_markup=markup)
     if group:
-        schedule_delete(sent.chat.id, sent.message_id, cfg.results_delete_minutes * 60)
+        await schedule_delete(sent.chat.id, sent.message_id, cfg.results_delete_minutes * 60)
 
 
 # ==========================================================================
@@ -462,7 +469,7 @@ async def admin_forward_indexer(message: Message) -> None:
     info = extract_media(message)
     emoji = "👀"
     if info:
-        status, _ = db.upsert_file(origin.chat.id, origin.message_id, info, message.caption or "")
+        status, _ = await db.upsert_file(origin.chat.id, origin.message_id, info, message.caption or "")
         emoji = "👍" if status in ("added", "updated") else "👌"
     try:
         await message.react([ReactionTypeEmoji(emoji=emoji)])
@@ -518,7 +525,7 @@ async def search_cmd(message: Message, command: CommandObject) -> None:
 
 @dp.message(Command("popular"))
 async def popular_cmd(message: Message) -> None:
-    rows = db.popular(10)
+    rows = await db.popular(10)
     if not rows:
         await message.answer("🔥 No downloads yet - be the first!")
         return
@@ -536,10 +543,10 @@ async def autofilter_cmd(message: Message, command: CommandObject) -> None:
         return
     arg = (command.args or "").strip().lower()
     if arg not in ("on", "off"):
-        state = "ON ✅" if db.chat_autofilter(message.chat.id) else "OFF ⛔"
+        state = "ON ✅" if await db.chat_autofilter(message.chat.id) else "OFF ⛔"
         await message.reply(f"Auto filter is <b>{state}</b>.\nUse <code>/autofilter on</code> or <code>off</code>.")
         return
-    db.set_chat_autofilter(message.chat.id, arg == "on")
+    await db.set_chat_autofilter(message.chat.id, arg == "on")
     await message.reply("✅ Auto filter is now <b>ON</b>." if arg == "on" else "⛔ Auto filter is now <b>OFF</b>.")
 
 
@@ -547,8 +554,8 @@ async def autofilter_cmd(message: Message, command: CommandObject) -> None:
 # Admin commands
 # ==========================================================================
 
-def stats_text() -> str:
-    s = db.stats()
+async def stats_text() -> str:
+    s = await db.stats()
     types = "\n".join(f"   {FILE_ICONS.get(k, '📁')} {k}: <b>{v}</b>" for k, v in s["by_type"].items()) or "   -"
     return (
         "📊 <b>Bot statistics</b>\n\n"
@@ -559,20 +566,20 @@ def stats_text() -> str:
         f"👤 Active users: <b>{s['users']}</b>  (blocked bot: {s['blocked']}, banned: {s['banned']})\n"
         f"👥 Groups: <b>{s['groups']}</b>\n"
         f"📺 Source channels: <b>{s['channels']}</b>\n"
-        f"⚙️ Full-text search: <b>{'FTS5' if s['fts'] else 'basic LIKE'}</b>"
+        f"⚙️ Database: <b>{s['engine']}</b>"
     )
 
 
-def missed_text() -> str:
-    rows = db.top_missed(15)
+async def missed_text() -> str:
+    rows = await db.top_missed(15)
     if not rows:
         return "🕵️ No missed searches yet."
     lines = [f"{i}. <code>{esc(r['query'])}</code> - {r['hits']}x" for i, r in enumerate(rows, 1)]
     return "🕵️ <b>Most wanted files that I could not find</b>\n\n" + "\n".join(lines)
 
 
-def channels_text() -> str:
-    rows = db.source_channels()
+async def channels_text() -> str:
+    rows = await db.source_channels()
     if not rows:
         return ("📺 No source channels registered.\nI index <b>every</b> channel where I am an admin.\n"
                 "Register channels with <code>/add_channel -100...</code> to limit indexing.")
@@ -615,23 +622,23 @@ async def admin_cmd(message: Message) -> None:
 
 @dp.message(Command("stats"), ADMIN)
 async def stats_cmd(message: Message) -> None:
-    await message.answer(stats_text())
+    await message.answer(await stats_text())
 
 
 @dp.message(Command("missed"), ADMIN)
 async def missed_cmd(message: Message) -> None:
-    await message.answer(missed_text())
+    await message.answer(await missed_text())
 
 
 @dp.message(Command("channels"), ADMIN)
 async def channels_cmd(message: Message) -> None:
-    await message.answer(channels_text())
+    await message.answer(await channels_text())
 
 
 @dp.message(Command("index"), ADMIN)
 async def index_cmd(message: Message) -> None:
     await message.answer(
-        f"📚 Indexed records: <b>{db.stats()['files']}</b>\n\n"
+        f"📚 Indexed records: <b>{(await db.stats())['files']}</b>\n\n"
         "• New posts in your source channels are indexed automatically (edits too).\n"
         "• The Bot API cannot read old channel history, so to add <b>old</b> files "
         "<b>forward</b> them from the channel to me in private chat. I react with 👍 for every file.\n"
@@ -645,7 +652,7 @@ async def add_channel_cmd(message: Message, command: CommandObject) -> None:
         channel_id = int((command.args or "").strip())
         chat = await bot.get_chat(channel_id)
         me = await bot.get_chat_member(channel_id, bot.id)
-        db.add_source_channel(channel_id, chat.title or str(channel_id), message.from_user.id)
+        await db.add_source_channel(channel_id, chat.title or str(channel_id), message.from_user.id)
         warning = "" if me.status == "administrator" else (
             "\n⚠️ I am <b>not an administrator</b> there yet - I cannot see new posts until you promote me.")
         await message.answer(f"✅ Added source channel: <b>{esc(chat.title)}</b>{warning}")
@@ -658,7 +665,7 @@ async def add_channel_cmd(message: Message, command: CommandObject) -> None:
 @dp.message(Command("remove_channel"), ADMIN)
 async def remove_channel_cmd(message: Message, command: CommandObject) -> None:
     try:
-        removed = db.remove_source_channel(int((command.args or "").strip()))
+        removed = await db.remove_source_channel(int((command.args or "").strip()))
         await message.answer("✅ Channel removed." if removed else "ℹ️ That channel was not registered.")
     except ValueError:
         await message.answer("Usage: <code>/remove_channel -1001234567890</code>")
@@ -667,7 +674,7 @@ async def remove_channel_cmd(message: Message, command: CommandObject) -> None:
 @dp.message(Command("delete_file"), ADMIN)
 async def delete_file_cmd(message: Message, command: CommandObject) -> None:
     try:
-        removed = db.delete_file(int((command.args or "").strip()))
+        removed = await db.delete_file(int((command.args or "").strip()))
         await message.answer("✅ Record deleted." if removed else "ℹ️ Record not found.")
     except ValueError:
         await message.answer("Usage: <code>/delete_file RECORD_ID</code>")
@@ -681,7 +688,7 @@ async def ban_cmd(message: Message, command: CommandObject) -> None:
         return
     parts = (command.args or "").split(maxsplit=1)
     reason = "" if message.reply_to_message else (parts[1] if len(parts) > 1 else "")
-    db.set_banned(user_id, True, reason or (command.args or ""))
+    await db.set_banned(user_id, True, reason or (command.args or ""))
     await message.answer(f"🚫 User <code>{user_id}</code> is blocked from the bot.")
 
 
@@ -691,7 +698,7 @@ async def unban_cmd(message: Message, command: CommandObject) -> None:
     if user_id is None:
         await message.answer("Usage: <code>/unban USER_ID</code> or reply to the user with /unban")
         return
-    db.set_banned(user_id, False)
+    await db.set_banned(user_id, False)
     await message.answer(f"✅ User <code>{user_id}</code> is unblocked.")
 
 
@@ -711,7 +718,7 @@ def target_user(message: Message, command: CommandObject) -> Optional[int]:
 
 @dp.message(Command("myplan"))
 async def myplan_cmd(message: Message) -> None:
-    until = db.premium_until(message.from_user.id)
+    until = await db.premium_until(message.from_user.id)
     if until:
         left = max(1, (until - int(time.time())) // 86400)
         await message.answer(f"💎 <b>Premium active</b>\nExpires: <b>{fmt_date(until)}</b> ({left} day(s) left)")
@@ -728,7 +735,7 @@ async def addpremium_cmd(message: Message, command: CommandObject) -> None:
             not message.reply_to_message and len(parts) < 2):
         await message.answer("Usage: <code>/addpremium USER_ID DAYS</code> (or reply with <code>/addpremium DAYS</code>)")
         return
-    until = db.add_premium(user_id, min(int(days_text), 3650))
+    until = await db.add_premium(user_id, min(int(days_text), 3650))
     await message.answer(f"💎 Premium for <code>{user_id}</code> until <b>{fmt_date(until)}</b>.")
     try:
         await bot.send_message(user_id, f"💎 <b>Premium activated!</b> Valid until <b>{fmt_date(until)}</b>.")
@@ -742,13 +749,13 @@ async def removepremium_cmd(message: Message, command: CommandObject) -> None:
     if user_id is None:
         await message.answer("Usage: <code>/removepremium USER_ID</code>")
         return
-    db.remove_premium(user_id)
+    await db.remove_premium(user_id)
     await message.answer(f"✅ Premium removed from <code>{user_id}</code>.")
 
 
 @dp.message(Command("premiumlist"), ADMIN)
 async def premiumlist_cmd(message: Message) -> None:
-    rows = db.premium_users()
+    rows = await db.premium_users()
     if not rows:
         await message.answer("💎 No active premium users.")
         return
@@ -796,7 +803,7 @@ async def broadcast_cmd(message: Message, command: CommandObject) -> None:
         await message.answer(BROADCAST_HELP)
         return
 
-    targets = db.broadcast_targets(audience)
+    targets = await db.broadcast_targets(audience)
     bid = uuid.uuid4().hex[:8]
     pending_broadcasts[bid] = {"admin": message.from_user.id, "audience": audience, **payload}
     await message.answer(
@@ -806,7 +813,7 @@ async def broadcast_cmd(message: Message, command: CommandObject) -> None:
 
 async def run_broadcast(bid: str, job: dict, status_message: Message) -> None:
     """Send the broadcast slowly enough to respect Telegram's flood limits."""
-    targets = db.broadcast_targets(job["audience"])
+    targets = await db.broadcast_targets(job["audience"])
     sent = failed = 0
     for index, target in enumerate(targets, 1):
         for attempt in range(2):                       # One retry after a flood wait.
@@ -820,13 +827,13 @@ async def run_broadcast(bid: str, job: dict, status_message: Message) -> None:
             except TelegramRetryAfter as exc:
                 await asyncio.sleep(exc.retry_after + 1)
             except TelegramForbiddenError:
-                db.mark_inactive(target)               # Blocked the bot / kicked it.
+                await db.mark_inactive(target)               # Blocked the bot / kicked it.
                 failed += 1
                 break
             except Exception as exc:
                 failed += 1
                 if "chat not found" in str(exc).lower():
-                    db.mark_inactive(target)
+                    await db.mark_inactive(target)
                 break
         await asyncio.sleep(0.05)                      # About 20 messages per second.
         if index % 100 == 0:
@@ -865,7 +872,7 @@ async def group_auto_filter(message: Message) -> None:
     user = message.from_user
     if not user or user.is_bot or message.via_bot:
         return
-    if not db.chat_autofilter(message.chat.id) or len(message.text) > 80:
+    if not await db.chat_autofilter(message.chat.id) or len(message.text) > 80:
         return                                          # Ignore long chatter.
     await perform_search(message, message.text)
 
@@ -894,7 +901,7 @@ async def noop_cb(call: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("x:"))
 async def close_cb(call: CallbackQuery) -> None:
     token = call.data[2:]
-    srow = db.get_search(token) if token != "-" else None
+    srow = await db.get_search(token) if token != "-" else None
     if srow and not may_use(call, srow):
         await call.answer("🙅 This is not your search.", show_alert=True)
         return
@@ -909,14 +916,14 @@ async def close_cb(call: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("p:"))
 async def page_cb(call: CallbackQuery) -> None:
     _, token, page = call.data.split(":", 2)
-    srow = db.get_search(token)
+    srow = await db.get_search(token)
     if not srow:
         await call.answer("⌛ This search expired. Please search again.", show_alert=True)
         return
     if not may_use(call, srow):
         await call.answer("🙅 This is not your search - send your own!", show_alert=True)
         return
-    rendered = render_page(token, int(page), call.message.chat.type != ChatType.PRIVATE)
+    rendered = await render_page(token, int(page), call.message.chat.type != ChatType.PRIVATE)
     await safe_edit(call, rendered[0], rendered[1])
     await call.answer()
 
@@ -924,15 +931,15 @@ async def page_cb(call: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("f:"))
 async def filter_cb(call: CallbackQuery) -> None:
     _, token, ftype = call.data.split(":", 2)
-    srow = db.get_search(token)
+    srow = await db.get_search(token)
     if not srow or ftype not in FILTER_LABELS:
         await call.answer("⌛ This search expired. Please search again.", show_alert=True)
         return
     if not may_use(call, srow):
         await call.answer("🙅 This is not your search - send your own!", show_alert=True)
         return
-    db.set_search_type(token, ftype)
-    rendered = render_page(token, 0, call.message.chat.type != ChatType.PRIVATE)
+    await db.set_search_type(token, ftype)
+    rendered = await render_page(token, 0, call.message.chat.type != ChatType.PRIVATE)
     await safe_edit(call, rendered[0], rendered[1])
     await call.answer()
 
@@ -967,7 +974,7 @@ async def check_sub_cb(call: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("req:"))
 async def request_cb(call: CallbackQuery) -> None:
-    srow = db.get_search(call.data[4:])
+    srow = await db.get_search(call.data[4:])
     if not srow:
         await call.answer("⌛ This search expired. Please search again.", show_alert=True)
         return
@@ -998,7 +1005,7 @@ async def nav_cb(call: CallbackQuery) -> None:
     elif page == "about":
         await safe_edit(call, f"ℹ️ <b>About</b>\n\n{esc(cfg.about_text)}", kb.back_keyboard())
     elif page == "popular":
-        rows = db.popular(10)
+        rows = await db.popular(10)
         text = "🔥 <b>Most downloaded files</b>" if rows else "🔥 No downloads yet - be the first!"
         await safe_edit(call, text, kb.popular_keyboard(
             rows, BOT_USERNAME, call.message.chat.type != ChatType.PRIVATE))
@@ -1013,12 +1020,21 @@ async def admin_cb(call: CallbackQuery) -> None:
         await call.answer("🚫 Admins only.", show_alert=True)
         return
     section = call.data[4:]
-    pages = {"stats": stats_text, "missed": missed_text, "channels": channels_text,
-             "broadcast": lambda: BROADCAST_HELP, "help": lambda: ADMIN_HELP}
-    if section in pages:
-        await safe_edit(call, pages[section](), kb.admin_back_keyboard())
+    if section == "stats":
+        text = await stats_text()
+    elif section == "missed":
+        text = await missed_text()
+    elif section == "channels":
+        text = await channels_text()
+    elif section == "broadcast":
+        text = BROADCAST_HELP
+    elif section == "help":
+        text = ADMIN_HELP
     else:
         await safe_edit(call, "🛠 <b>Admin panel</b>", kb.admin_keyboard())
+        await call.answer()
+        return
+    await safe_edit(call, text, kb.admin_back_keyboard())
     await call.answer()
 
 
@@ -1028,14 +1044,14 @@ async def admin_cb(call: CallbackQuery) -> None:
 
 @dp.inline_query()
 async def inline_search(query: InlineQuery) -> None:
-    if not cfg.inline_enabled or db.is_banned(query.from_user.id):
+    if not cfg.inline_enabled or await db.is_banned(query.from_user.id):
         await query.answer([], cache_time=5, is_personal=True)
         return
     tokens = tokenize(query.query)
     if not tokens or len(" ".join(tokens)) < 2:
         await query.answer([], cache_time=1, is_personal=True)
         return
-    rows, _ = db.search(tokens, "all", 20, 0)
+    rows, _ = await db.search(tokens, "all", 20, 0)
     results = []
     for row in rows:
         size = human_size(row["file_size"])
@@ -1079,13 +1095,13 @@ async def post_update(record_id: int, info: dict) -> None:
         movie = None
         if tmdb:
             key = cache_key(title, year)
-            cached = db.cache_get(key)
+            cached = await db.cache_get(key)
             if cached is not None:
                 movie = json.loads(cached)
             else:
                 movie = await tmdb.find_movie(title, year)
                 if movie:                            # Do not cache misses (TMDB may be down).
-                    db.cache_set(key, dumps(movie))
+                    await db.cache_set(key, dumps(movie))
         caption = build_caption(movie, title + (f" ({year})" if year else ""),
                                 detect_quality(info["file_name"]), human_size(info["file_size"]))
         markup = kb.markup([kb.btn("📥 Get File", url=kb.deep_link(BOT_USERNAME, record_id), color=kb.GREEN)],
@@ -1104,12 +1120,12 @@ async def post_update(record_id: int, info: dict) -> None:
 
 async def channel_indexer(message: Message) -> None:
     """Index new posts (and edits) from source channels."""
-    if not db.is_indexable_channel(message.chat.id):
+    if not await db.is_indexable_channel(message.chat.id):
         return
     info = extract_media(message)
     if not info:
         return
-    status, record_id = db.upsert_file(message.chat.id, message.message_id, info, message.caption or "")
+    status, record_id = await db.upsert_file(message.chat.id, message.message_id, info, message.caption or "")
     # A brand new movie file -> announce it in the update channel with a poster.
     if (status == "added" and cfg.update_channel_id
             and (info["file_type"] == "video" or info["mime_type"].startswith("video/")
@@ -1128,9 +1144,9 @@ async def on_my_chat_member(update: ChatMemberUpdated) -> None:
     active = update.new_chat_member.status not in ("left", "kicked")
     chat = update.chat
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-        db.upsert_chat(chat.id, chat.title or "", chat.type, active)
+        await db.upsert_chat(chat.id, chat.title or "", chat.type, active)
     elif chat.type == ChatType.PRIVATE:
-        db.set_user_active(chat.id, active)
+        await db.set_user_active(chat.id, active)
 
 
 @dp.error()
@@ -1149,7 +1165,7 @@ async def maintenance_loop() -> None:
     ticks = 0
     while True:
         try:
-            due = db.due_deletes()
+            due = await db.due_deletes()
             done = []
             for row in due:
                 try:
@@ -1161,10 +1177,10 @@ async def maintenance_loop() -> None:
                     pass                                # Already gone / no rights.
                 done.append(row["id"])
             if done:
-                db.remove_scheduled(done)
+                await db.remove_scheduled(done)
             ticks += 1
             if ticks % 30 == 0:
-                db.cleanup_searches()
+                await db.cleanup_searches()
         except Exception:
             log.exception("Maintenance loop error")
         await asyncio.sleep(20)
@@ -1222,7 +1238,7 @@ async def register_env_channels() -> None:
                 log.warning("Bot is not an admin of source channel %s - it cannot see new posts.", channel_id)
         except Exception:
             log.warning("Could not read source channel %s (wrong id, or bot not added?)", channel_id)
-        db.add_source_channel(channel_id, title, 0)
+        await db.add_source_channel(channel_id, title, 0)
         log.info("Source channel registered from .env: %s (%s)", title, channel_id)
 
 
@@ -1230,8 +1246,10 @@ async def main() -> None:
     global BOT_USERNAME
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
-    log.info("Starting @%s | files indexed: %s | FTS5: %s",
-             BOT_USERNAME, db.stats()["files"], db.fts_enabled)
+    await db.init()                      # Connects to MongoDB / no-op for SQLite.
+    stats = await db.stats()
+    log.info("Starting @%s | files indexed: %s | database: %s",
+             BOT_USERNAME, stats["files"], stats["engine"])
     if not cfg.admin_ids:
         log.warning("ADMIN_IDS is empty - nobody can use the admin commands!")
     await register_env_channels()

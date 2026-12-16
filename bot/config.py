@@ -118,6 +118,10 @@ class Config:
     tmdb_language: str             # e.g. en-US, hi-IN
     update_channel_id: int         # Channel that receives poster posts (0 = off).
 
+    # --- Storage -------------------------------------------------------------
+    mongo_uri: str                 # MongoDB connection string ("" = use SQLite).
+    mongo_db_name: str             # Database name inside MongoDB.
+
     # --- Hosting -----------------------------------------------------------
     port: int                      # If > 0, start a tiny health-check server.
 
@@ -167,5 +171,7 @@ def load_config() -> Config:
         tmdb_api_key=_get_str("TMDB_API_KEY"),
         tmdb_language=_get_str("TMDB_LANGUAGE", "en-US"),
         update_channel_id=_get_int("UPDATE_CHANNEL_ID", 0),
+        mongo_uri=_get_str("MONGO_URI"),
+        mongo_db_name=_get_str("MONGO_DB_NAME", "autofilter"),
         port=_get_int("PORT", 0, 0, 65535),
     )
