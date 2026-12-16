@@ -81,6 +81,7 @@ class TMDBClient:
     def __init__(self, api_key: str, language: str = "en-US") -> None:
         self.api_key = api_key
         self.language = language
+        self.last_error = ""          # Human readable reason of the last failure.
 
     async def _get(self, path: str, **params) -> Optional[dict]:
         import aiohttp  # Imported here so the pure helpers work without it.
@@ -93,16 +94,20 @@ class TMDBClient:
         else:
             params["api_key"] = self.api_key
         params["language"] = self.language
+        self.last_error = ""
         try:
             timeout = aiohttp.ClientTimeout(total=10)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(f"{API}{path}", params=params, headers=headers) as resp:
                     if resp.status != 200:
                         log.warning("TMDB %s returned HTTP %s", path, resp.status)
+                        self.last_error = ("HTTP 401 - the API key is wrong" if resp.status == 401
+                                           else f"HTTP {resp.status}")
                         return None
                     return await resp.json()
-        except Exception:
+        except Exception as exc:
             log.exception("TMDB request failed")
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return None
 
     async def find_movie(self, title: str, year: Optional[int]) -> Optional[dict]:

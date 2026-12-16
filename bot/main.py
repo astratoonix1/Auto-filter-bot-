@@ -97,6 +97,19 @@ def esc(value) -> str:
     return html.escape(str(value or ""))
 
 
+async def notify_admins(text: str) -> None:
+    """Send a private message to every admin (errors are ignored)."""
+    for admin_id in cfg.admin_ids:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            pass                                      # Admin never pressed /start.
+
+
+last_update = {"time": 0.0, "ok": None, "error": ""}   # Result of the latest poster post.
+last_error_notice = {"time": 0.0}                       # Throttle for error alerts.
+
+
 def is_admin(user_id: Optional[int]) -> bool:
     return user_id is not None and user_id in cfg.admin_ids
 
@@ -601,6 +614,9 @@ ADMIN_HELP = (
     "/addpremium <i>user_id days</i> - give or extend premium\n"
     "/removepremium <i>user_id</i> and /premiumlist\n"
     "/broadcast <i>[users|groups|all] text</i> - or reply to a message with /broadcast\n"
+    "/diagnose - checks channels, TMDB, inline and group settings\n"
+    "/testupdate - sends a sample poster post to the update channel\n"
+    "/announce <i>name or id</i> - post a poster update for an indexed file\n"
     "/index - how indexing works\n\n"
     "📥 <b>Index old files:</b> forward them from the channel to me in private chat."
 )
@@ -780,6 +796,102 @@ async def kick_cmd(message: Message, command: CommandObject) -> None:
         await message.answer(f"👢 User <code>{user_id}</code> was kicked.")
     except Exception as exc:
         await message.answer(f"❌ Could not kick (does the bot have the ban right?)\n<code>{esc(exc)}</code>")
+
+
+# ---- Diagnostics and manual announcements -----------------------------------
+
+async def check_channel(chat_id: int, need_post: bool = False) -> str:
+    """One line describing whether the bot can work in a channel."""
+    try:
+        chat = await bot.get_chat(chat_id)
+        member = await bot.get_chat_member(chat_id, bot.id)
+    except Exception as exc:
+        return f"❌ <code>{chat_id}</code> - cannot access it: <code>{esc(shorten(str(exc), 120))}</code>"
+    name = esc(chat.title or chat_id)
+    if member.status != "administrator":
+        return f"❌ <b>{name}</b> - the bot is <b>not an admin</b> there"
+    if need_post and not getattr(member, "can_post_messages", False):
+        return f"❌ <b>{name}</b> - the bot is admin but has no <b>Post messages</b> right"
+    return f"✅ <b>{name}</b>"
+
+
+@dp.message(Command("diagnose"), ADMIN)
+async def diagnose_cmd(message: Message) -> None:
+    """A checklist that explains why something is not working."""
+    me = await bot.get_me()
+    stats = await db.stats()
+    lines = ["🩺 <b>Diagnosis</b>", "",
+             f"💾 Database: <b>{stats['engine']}</b> - files indexed: <b>{stats['files']}</b>"]
+    lines.append("👥 Group search: " + (
+        "✅ privacy mode is OFF" if me.can_read_all_group_messages else
+        "❌ privacy mode is ON. BotFather → /setprivacy → Disable, then remove and re-add the bot to the group"))
+    lines.append("⚡ Inline mode: " + (
+        "✅ enabled" if me.supports_inline_queries else "❌ disabled. BotFather → /setinline"))
+
+    sources = [r["chat_id"] for r in await db.source_channels()]
+    lines += ["", "📺 <b>Source channels</b>"]
+    if not sources:
+        lines.append("⚠️ none registered (put the id in SOURCE_CHANNELS or use /add_channel)")
+    for chat_id in sources:
+        lines.append(await check_channel(chat_id))
+    lines += ["", "📣 <b>Update channel</b>"]
+    if not cfg.update_channel_id:
+        lines.append("⚠️ UPDATE_CHANNEL_ID is not set - no poster posts will be made")
+    else:
+        lines.append(await check_channel(cfg.update_channel_id, need_post=True))
+        if cfg.update_channel_id in sources:
+            lines.append("❌ The update channel is ALSO a source channel. Remove it from SOURCE_CHANNELS.")
+    lines += ["", "🎞 <b>TMDB</b>"]
+    if not tmdb:
+        lines.append("⚠️ TMDB_API_KEY is not set - posts will have no poster")
+    else:
+        movie = await tmdb.find_movie("Inception", 2010)
+        lines.append(f"✅ working (found: {esc(movie['title'])})" if movie
+                     else f"❌ failed: <code>{esc(tmdb.last_error or 'no result')}</code>")
+    if last_update["ok"] is not None:
+        when = time.strftime("%H:%M:%S UTC", time.gmtime(last_update["time"]))
+        lines += ["", f"🕒 Last poster post ({when}): " + (
+            "✅ sent" if last_update["ok"] else f"❌ <code>{esc(shorten(last_update['error'], 200))}</code>")]
+    lines += ["", "ℹ️ A poster post is made only for <b>new</b> files posted in a source channel. "
+                  "Files indexed by forwarding, or that were already indexed (duplicates), are not announced - "
+                  "use /announce for those."]
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("testupdate"), ADMIN)
+async def testupdate_cmd(message: Message) -> None:
+    """Send a sample poster post to the update channel and show the exact result."""
+    if not cfg.update_channel_id:
+        await message.answer("❌ UPDATE_CHANNEL_ID is not set in your .env")
+        return
+    sample = {"file_name": "Inception.2010.1080p.BluRay.mkv", "file_size": 2 * 1024 ** 3,
+              "file_type": "video", "mime_type": "video/mp4"}
+    error = await post_update(0, sample)
+    await message.answer("✅ Test post sent to the update channel (its Get File button is only a sample)."
+                         if not error else f"❌ Test failed:\n<code>{esc(shorten(error, 400))}</code>\n\nRun /diagnose.")
+
+
+@dp.message(Command("announce"), ADMIN)
+async def announce_cmd(message: Message, command: CommandObject) -> None:
+    """Post a poster update for a file that is already indexed: /announce name or id."""
+    arg = (command.args or "").strip()
+    if not arg:
+        await message.answer("Usage: <code>/announce movie name</code> or <code>/announce RECORD_ID</code>")
+        return
+    if not cfg.update_channel_id:
+        await message.answer("❌ UPDATE_CHANNEL_ID is not set in your .env")
+        return
+    if arg.isdigit():
+        row = await db.get_file(int(arg))
+    else:
+        rows, _ = await db.search(tokenize(arg), "all", 1, 0)
+        row = rows[0] if rows else None
+    if not row:
+        await message.answer("❌ I did not catch this file in the index.")
+        return
+    error = await post_update(row["id"], {"file_name": row["file_name"], "file_size": row["file_size"]})
+    await message.answer(f"✅ Posted: <code>{esc(row['file_name'])}</code>" if not error
+                         else f"❌ Failed:\n<code>{esc(shorten(error, 400))}</code>")
 
 
 # ---- Broadcast ------------------------------------------------------------
@@ -1042,24 +1154,56 @@ async def admin_cb(call: CallbackQuery) -> None:
 # Inline mode:  @bot_username words
 # ==========================================================================
 
+async def warm_cache(title: str, year) -> None:
+    """Fetch a poster in the background so the NEXT inline search shows it."""
+    try:
+        movie = await tmdb.find_movie(title, year)
+        if movie:
+            await db.cache_set(cache_key(title, year), dumps(movie))
+    except Exception:
+        log.exception("TMDB cache warm-up failed")
+
+
 @dp.inline_query()
 async def inline_search(query: InlineQuery) -> None:
+    """
+    Inline mode: type @bot_username in any chat.
+
+    * Empty text  -> the newest files.
+    * Some text   -> matching files.
+    Every result shows the TMDB poster as thumbnail when it is already cached
+    (posters are cached when an update post is made, and fetched in the
+    background for movies that are not cached yet).
+    """
     if not cfg.inline_enabled or await db.is_banned(query.from_user.id):
         await query.answer([], cache_time=5, is_personal=True)
         return
     tokens = tokenize(query.query)
-    if not tokens or len(" ".join(tokens)) < 2:
+    if tokens and len(" ".join(tokens)) >= 2:
+        rows, _ = await db.search(tokens, "all", 20, 0)
+    elif not query.query.strip():
+        rows = await db.latest(20)
+    else:
         await query.answer([], cache_time=1, is_personal=True)
         return
-    rows, _ = await db.search(tokens, "all", 20, 0)
-    results = []
+
+    results, to_warm = [], []
     for row in rows:
         size = human_size(row["file_size"])
+        poster = ""
+        parsed = parse_title(row["file_name"])
+        if parsed:
+            cached = await db.cache_get(cache_key(*parsed))
+            if cached:
+                poster = (json.loads(cached) or {}).get("poster_url", "")
+            elif tmdb:
+                to_warm.append(parsed)
         link = kb.deep_link(BOT_USERNAME, row["id"])
         results.append(InlineQueryResultArticle(
             id=str(row["id"]),
             title=shorten(f"{FILE_ICONS.get(row['file_type'], '📁')} {row['file_name']}", 80),
             description=f"{row['file_type']} • {size}" if size else row["file_type"],
+            thumbnail_url=poster or None,
             input_message_content=InputTextMessageContent(
                 message_text=f"📁 <b>{esc(row['file_name'])}</b>\n{size}\n\nTap the button to get this file.",
                 parse_mode="HTML"),
@@ -1073,24 +1217,28 @@ async def inline_search(query: InlineQuery) -> None:
                 message_text=f"❌ <b>I did not catch this file:</b> <code>{esc(query.query)}</code>",
                 parse_mode="HTML")))
     await query.answer(results, cache_time=5, is_personal=True)
+    for title, year in list(dict.fromkeys(to_warm))[:5]:
+        spawn(warm_cache(title, year))
 
 
 # ==========================================================================
 # Channel indexing and membership changes
 # ==========================================================================
 
-async def post_update(record_id: int, info: dict) -> None:
+async def post_update(record_id: int, info: dict) -> str:
     """
-    Announce a new movie in the update channel.
+    Announce a movie in the update channel.
 
     Steps: clean the title from the file name -> ask TMDB (cached) -> post the
     poster with a green "Get File" button that opens this bot and delivers the
     file.  If TMDB knows nothing (or is not configured) a text-only post is made.
+
+    Returns an empty string on success, otherwise a readable error text.
     """
     try:
         parsed = parse_title(info["file_name"])
         if not parsed:
-            return                                   # TV episode or unreadable name.
+            return "I could not read a movie title from this file name (TV episodes are skipped)."
         title, year = parsed
         movie = None
         if tmdb:
@@ -1110,12 +1258,29 @@ async def post_update(record_id: int, info: dict) -> None:
             try:
                 await bot.send_photo(cfg.update_channel_id, movie["poster_url"], caption=caption,
                                      reply_markup=markup)
-                return
-            except TelegramBadRequest:
-                log.warning("Poster upload failed, posting text only.")
+                last_update.update(time=time.time(), ok=True, error="")
+                return ""
+            except TelegramBadRequest as exc:
+                if "chat not found" in str(exc).lower():
+                    raise
+                log.warning("Poster upload failed (%s), posting text only.", exc)
         await bot.send_message(cfg.update_channel_id, caption, reply_markup=markup)
-    except Exception:
+        last_update.update(time=time.time(), ok=True, error="")
+        return ""
+    except Exception as exc:
         log.exception("Could not post the update for record %s", record_id)
+        error = f"{type(exc).__name__}: {exc}"
+        last_update.update(time=time.time(), ok=False, error=error)
+        return error
+
+
+async def announce(record_id: int, info: dict) -> None:
+    """Automatic announcement; tells the admins privately if it fails."""
+    error = await post_update(record_id, info)
+    if error:
+        await notify_admins(
+            f"⚠️ <b>Update post failed</b>\nFile: <code>{esc(shorten(info['file_name'], 80))}</code>\n"
+            f"Reason: <code>{esc(shorten(error, 300))}</code>\n\nRun /diagnose to check the setup.")
 
 
 async def channel_indexer(message: Message) -> None:
@@ -1130,7 +1295,7 @@ async def channel_indexer(message: Message) -> None:
     if (status == "added" and cfg.update_channel_id
             and (info["file_type"] == "video" or info["mime_type"].startswith("video/")
                  or re.search(r"\.(mkv|mp4|avi|mov|webm)$", info["file_name"], re.I))):
-        spawn(post_update(record_id, info))
+        spawn(announce(record_id, info))
     log.info("Index %s: record %s (%s)", status, record_id, info["file_name"])
 
 
@@ -1151,8 +1316,13 @@ async def on_my_chat_member(update: ChatMemberUpdated) -> None:
 
 @dp.error()
 async def on_error(event: ErrorEvent) -> bool:
-    """Log every unexpected error instead of crashing the polling loop."""
+    """Log every unexpected error and (at most once a minute) tell the admins."""
     log.error("Unhandled error: %s", event.exception, exc_info=event.exception)
+    if time.time() - last_error_notice["time"] > 60:
+        last_error_notice["time"] = time.time()
+        exc = event.exception
+        await notify_admins(f"⚠️ <b>Bot error</b>\n<code>{esc(type(exc).__name__)}: "
+                            f"{esc(shorten(str(exc), 300))}</code>")
     return True
 
 
@@ -1254,6 +1424,18 @@ async def main() -> None:
         log.warning("ADMIN_IDS is empty - nobody can use the admin commands!")
     await register_env_channels()
     await setup_commands()
+    warnings = []
+    if not me.can_read_all_group_messages:
+        warnings.append("Group search is off (BotFather → /setprivacy → Disable)")
+    if cfg.inline_enabled and not me.supports_inline_queries:
+        warnings.append("Inline mode is off (BotFather → /setinline)")
+    if not cfg.update_channel_id:
+        warnings.append("UPDATE_CHANNEL_ID is not set")
+    if not cfg.tmdb_api_key:
+        warnings.append("TMDB_API_KEY is not set")
+    await notify_admins(
+        f"✅ <b>Bot started</b> (@{esc(BOT_USERNAME)})\nDatabase: <b>{stats['engine']}</b> - files: <b>{stats['files']}</b>"
+        + ("\n\n⚠️ " + "\n⚠️ ".join(warnings) if warnings else "") + "\n\nSend /diagnose for a full check.")
     spawn(maintenance_loop())
     if cfg.port:
         await start_health_server(cfg.port)

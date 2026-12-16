@@ -289,6 +289,10 @@ class Database:
             (limit,),
         ).fetchall()
 
+    def latest(self, limit: int = 20) -> List[sqlite3.Row]:
+        """Newest indexed files (shown when someone opens inline mode with no text)."""
+        return self.conn.execute("SELECT * FROM files ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
     def vocabulary(self, limit_rows: int = 20000) -> List[str]:
         """Unique words of the newest files, used for spelling suggestions."""
         words = set()

@@ -128,6 +128,9 @@ class MongoDatabase:
             [("downloads", -1), ("id", -1)]).limit(limit)
         return await cursor.to_list(limit)
 
+    async def latest(self, limit: int = 20) -> List[dict]:
+        return await self.db.files.find().sort("id", -1).limit(limit).to_list(limit)
+
     async def vocabulary(self, limit_rows: int = 20000) -> List[str]:
         words = set()
         cursor = self.db.files.find({}, {"search_text": 1}).sort("id", -1).limit(limit_rows)
