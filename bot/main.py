@@ -1211,6 +1211,21 @@ async def setup_commands() -> None:
             pass                                        # Admin has not started the bot yet.
 
 
+async def register_env_channels() -> None:
+    """Register the channels listed in SOURCE_CHANNELS (same as /add_channel)."""
+    for channel_id in cfg.source_channels:
+        title = str(channel_id)
+        try:
+            title = (await bot.get_chat(channel_id)).title or title
+            member = await bot.get_chat_member(channel_id, bot.id)
+            if member.status != "administrator":
+                log.warning("Bot is not an admin of source channel %s - it cannot see new posts.", channel_id)
+        except Exception:
+            log.warning("Could not read source channel %s (wrong id, or bot not added?)", channel_id)
+        db.add_source_channel(channel_id, title, 0)
+        log.info("Source channel registered from .env: %s (%s)", title, channel_id)
+
+
 async def main() -> None:
     global BOT_USERNAME
     me = await bot.get_me()
@@ -1219,6 +1234,7 @@ async def main() -> None:
              BOT_USERNAME, db.stats()["files"], db.fts_enabled)
     if not cfg.admin_ids:
         log.warning("ADMIN_IDS is empty - nobody can use the admin commands!")
+    await register_env_channels()
     await setup_commands()
     spawn(maintenance_loop())
     if cfg.port:

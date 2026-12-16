@@ -100,6 +100,9 @@ class Config:
     protect_free: bool             # Free users cannot forward/save delivered files.
     premium_contact: str           # Shown to users who must upgrade, e.g. @youradmin
 
+    # --- Source channels (where the movie files are posted) -----------------
+    source_channels: frozenset     # Channel ids registered automatically at start-up.
+
     # --- Access control ----------------------------------------------------
     force_sub_channels: Tuple[str, ...]  # Channels users must join first.
     request_chat_id: int           # Extra chat that receives file requests.
@@ -150,6 +153,7 @@ def load_config() -> Config:
         free_daily_limit=_get_int("FREE_DAILY_LIMIT", 0, 0, 1000),
         protect_free=_get_bool("PROTECT_FREE", True),
         premium_contact=_get_str("PREMIUM_CONTACT", "the admins"),
+        source_channels=_get_int_set("SOURCE_CHANNELS"),
         force_sub_channels=tuple(dict.fromkeys(channels)),
         request_chat_id=_get_int("REQUEST_CHAT_ID", 0),
         start_message=_get_str(
